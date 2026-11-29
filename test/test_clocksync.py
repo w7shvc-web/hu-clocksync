@@ -44,6 +44,17 @@ ok(v == 'fail', 'never years ahead: ' + n)
 v, t, n = cs.decide({H[0]: {'offset': 0}}, REAL)
 ok(v == 'fail', 'fewer than three sites changes nothing')
 
+v, t, n = cs.decide(res([0.3, -0.5, 1.0]), REAL)
+ok(v == 'keep' and abs(t - REAL - 0.3) < 0.01, 'keep still gives the right time, for the guard')
+
+# the 5-second guard: carries the verified time forward on the boot clock, no internet
+ref_true, ref_boot = REAL, 1000.0
+ok(cs.guard_target(ref_true, ref_boot, 1600.0, REAL + 600.2) is None, 'the clock still right 10 min later: left alone')
+t = cs.guard_target(ref_true, ref_boot, 1640.0, REAL + 640 + 168 * 86400)
+ok(t is not None and abs(t - (REAL + 640)) < 1e-6, 'moved 168 days ahead again: put back to the right time')
+ok(cs.guard_target(ref_true, ref_boot, 1700.0, REAL + 700 + 30) is None, '30 s off (under GUARD_STEP_S): left alone')
+ok(cs.GUARD_S == 5, 'checks every 5 s')
+
 # the packed kit is what the deploy tool checks (sha256 per file, payload paths)
 with tempfile.TemporaryDirectory() as d:
     sys.path.insert(0, os.path.join(root, 'tools'))

@@ -1,9 +1,9 @@
 {
   "id": "hu-clocksync",
   "kind": "tool",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "title": "Clock sync",
-  "description": "Sets the head unit's system clock from three HTTPS sites (Google, Cloudflare, Apple) when all three agree, at start and every hour, through the internet uplink. Fixes apps that say 'No connection' because the system clock is far off while the iDrive shows the right time. Never touches the hardware clock, coding or other ECUs; remove it to stop.",
+  "description": "Sets the head unit's system clock from three HTTPS sites (Google, Cloudflare, Apple) when all three agree, at start and every hour through the internet uplink, and every 5 seconds puts the clock back if something else moved it. Fixes apps that say 'No connection' because the system clock is far off while the iDrive shows the right time. Never touches the hardware clock, coding or other ECUs; remove it to stop.",
   "requires": {
     "mgu-deploy": "0.7.0",
     "mgu-python": "1.0.2",

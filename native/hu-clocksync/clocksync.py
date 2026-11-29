@@ -15,8 +15,9 @@ Safety:
     updater does the same.
   - All three sites must answer and agree within AGREE_S seconds, else nothing changes.
   - Never sets a time before BUILT or more than MAX_YEARS after it; never steps for less than MIN_STEP_S.
-  - If the clock keeps being moved away again (FIGHT_MAX big corrections within a day), it backs off to every
-    BACKOFF_S and says so, instead of fighting whatever sets it.
+  - Every GUARD_S seconds it compares the system clock with the last verified reading (carried forward on the
+    boot clock, no internet): moved by more than GUARD_STEP_S, it is put back at once. On this car something
+    else keeps setting the clock 168 days ahead, and the owner chose to keep correcting it.
   - Writes nothing but its own log; never touches the hardware clock (RTC).
 """
 import email.utils
@@ -29,7 +30,7 @@ import subprocess
 import sys
 import time
 
-VERSION = '0.1.0'
+VERSION = '0.2.0'
 BUILT = 1795824000            # 2026-11-28 00:00:00 UTC: no correct time is earlier than this build
 MAX_YEARS = 5
 HOSTS = ('www.google.com', 'www.cloudflare.com', 'www.apple.com')  # each answers HEAD / with a fresh Date
@@ -45,10 +46,9 @@ MIN_STEP_S = 60
 OK_S = 3600
 RETRY_S = 300
 WAIT_S = 30
-FIGHT_DAY_S = 86400
-FIGHT_BIG_S = 86400
-FIGHT_MAX = 3
-BACKOFF_S = 6 * 3600
+GUARD_S = 5                   # how often the system clock is compared with the last verified reading
+GUARD_STEP_S = 60             # moved further than this: put back at once (no internet needed)
+SUMMARY_S = 600
 TIMEOUT_S = 10
 
 
@@ -191,7 +191,8 @@ def fetch(lease):
 # ---------------------------------------------------------------- the decision (pure, tested)
 
 def decide(results, now):
-    """('set', target, note) | ('keep', None, note) | ('fail', None, note) for the sites' results at time now."""
+    """('set', target, note) | ('keep', target, note) | ('fail', None, note) for the sites' results at time now;
+    target is the right time at the moment now was read."""
     bad = ['%s: %s' % (h, r.get('error', 'no answer')) for h, r in results.items() if 'offset' not in r]
     if bad or len(results) != len(HOSTS):
         return 'fail', None, 'not every site answered (' + '; '.join(bad or ['missing']) + ')'
@@ -204,7 +205,7 @@ def decide(results, now):
     if target < BUILT or target > BUILT + MAX_YEARS * 365.25 * 86400:
         return 'fail', None, 'the sites say %s, outside what this build accepts' % iso(target)
     if abs(off) < MIN_STEP_S:
-        return 'keep', None, 'the clock is right (off by %.1f s)' % off
+        return 'keep', target, 'the clock is right (off by %.1f s)' % off
     return 'set', target, 'the clock is off by %.0f s (%.1f days): %s -> %s' % (off, off / 86400, iso(now), iso(target))
 
 
@@ -252,7 +253,7 @@ def lease_ready(lease):
 
 def once(log, lease, apply):
     results = run_child(lease)
-    now = time.time()
+    now, b = time.time(), boot()
     verdict, target, note = decide(results, now)
     if verdict == 'set' and apply:
         before = time.time()
@@ -260,45 +261,65 @@ def once(log, lease, apply):
         log('set the clock: ' + note + ' (was %s)' % iso(before))
     else:
         log(('would set: ' if verdict == 'set' else '') + note)
-    return verdict, target, now
+    return verdict, target, b
+
+
+def boot():
+    """Seconds since boot, counting suspend; never moved by clock changes."""
+    return time.clock_gettime(getattr(time, 'CLOCK_BOOTTIME', time.CLOCK_MONOTONIC))
+
+
+def guard_target(ref_true, ref_boot, boot_now, wall_now):
+    """The right time now from the last verified reading, if the system clock has been moved away from it."""
+    expected = ref_true + (boot_now - ref_boot)
+    return expected if abs(wall_now - expected) > GUARD_STEP_S else None
 
 
 def run(lease):
     log = Log(os.path.join(STATE, 'clocksync.log'))
-    log('hu-clocksync %s starting' % VERSION)
+    log('hu-clocksync %s starting (guard every %d s)' % (VERSION, GUARD_S))
     ok, why = uid_free(UID)
     if not ok:
         log('stopping: ' + why + '; nothing changed')
         while True:
             time.sleep(OK_S)
-    big = []
+    ref = None                 # (true time, boot()) of the last internet reading all sites agreed on
+    next_check = 0.0
     waiting = False
+    resets, summary_at = 0, boot()
     while True:
-        if not lease_ready(lease):
-            if not waiting:
-                log('waiting for the internet uplink (%s)' % lease)
-                waiting = True
-            time.sleep(WAIT_S)
-            continue
-        waiting = False
-        try:
-            verdict, target, now = once(log, lease, apply=True)
-        except Exception as e:  # noqa: BLE001: never crash-loop; try again later
-            log('sync failed: %s' % e)
-            time.sleep(RETRY_S)
-            continue
-        if verdict == 'fail':
-            time.sleep(RETRY_S)
-            continue
-        if verdict == 'set' and abs(target - now) >= FIGHT_BIG_S:
-            mono = time.monotonic()
-            big = [m for m in big if mono - m < FIGHT_DAY_S] + [mono]
-            if len(big) >= FIGHT_MAX:
-                log('the clock was moved away %d times within a day: something else sets it; '
-                    'checking only every %d h now' % (len(big), BACKOFF_S // 3600))
-                time.sleep(BACKOFF_S)
-                continue
-        time.sleep(OK_S)
+        b = boot()
+        if b >= next_check:
+            if not lease_ready(lease):
+                if not waiting:
+                    log('waiting for the internet uplink (%s)' % lease)
+                    waiting = True
+                next_check = b + WAIT_S
+            else:
+                waiting = False
+                try:
+                    verdict, true_now, at = once(log, lease, apply=True)
+                    if verdict == 'fail':
+                        next_check = boot() + RETRY_S
+                    else:
+                        ref = (true_now, at)
+                        next_check = boot() + OK_S
+                except Exception as e:  # noqa: BLE001: never crash-loop; try again later
+                    log('sync failed: %s' % e)
+                    next_check = boot() + RETRY_S
+        if ref:
+            target = guard_target(ref[0], ref[1], boot(), time.time())
+            if target is not None:
+                was = time.time()
+                time.clock_settime(time.CLOCK_REALTIME, target)
+                resets += 1
+                if resets == 1:
+                    log('the clock was moved to %s; put back to %s' % (iso(was), iso(target)))
+        if boot() - summary_at >= SUMMARY_S:
+            if resets:
+                log('put the clock back %d times in the last %d min' % (resets, SUMMARY_S // 60))
+            resets, summary_at = 0, boot()
+        time.sleep(GUARD_S)
 
 
 def main(argv):
