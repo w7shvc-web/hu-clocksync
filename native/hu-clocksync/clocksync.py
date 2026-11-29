@@ -30,7 +30,7 @@ import subprocess
 import sys
 import time
 
-VERSION = '0.2.0'
+VERSION = '0.3.0'
 BUILT = 1795824000            # 2026-11-28 00:00:00 UTC: no correct time is earlier than this build
 MAX_YEARS = 5
 HOSTS = ('www.google.com', 'www.cloudflare.com', 'www.apple.com')  # each answers HEAD / with a fresh Date
@@ -264,6 +264,53 @@ def once(log, lease, apply):
     return verdict, target, b
 
 
+RECMGR = '/etc/recmgr-restartlist.conf'
+RECMGR_AT_BOOT = '/var/opt/mgu-deploy/recmgr-at-boot.json'
+BOOT_ID = '/proc/sys/kernel/random/boot_id'
+
+
+def note_recmgr_at_boot(log, skew, recmgr=RECMGR, at_boot=RECMGR_AT_BOOT, boot_id_file=BOOT_ID, now=None, up=None):
+    """mgu-deploy decides whether BMW's recmgr loaded its restart list at this boot by comparing the list's mtime
+    with btime (now - uptime). The list was last written while the clock was skew seconds ahead, so its mtime looks
+    later than this boot and every tool shows "takes effect after reboot", at every boot. mgu-deploy trusts its own
+    copy of the list as loaded at boot when one names this boot (recmgrLoaded, recmgr-at-boot.json): write that
+    copy, exactly as mgu-deploy's noteRecmgrAtBoot would, but only when the list's mtime corrected by skew is
+    before this boot (so the list really is the one recmgr read). Returns a note, or None when nothing was done."""
+    try:
+        if skew < 86400:
+            return None
+        st = os.stat(recmgr)
+        now = time.time() if now is None else now
+        up = boot() if up is None else up
+        btime = now - up
+        if st.st_mtime <= now + 3600:
+            return None                     # not written by the wrong clock: mgu-deploy's own check works
+        if st.st_mtime - skew >= btime - 1:
+            return None                     # written during this boot: not what recmgr loaded
+        with open(boot_id_file) as f:
+            bid = f.read().strip()
+        try:
+            with open(at_boot) as f:
+                if json.load(f).get('boot') == bid:
+                    return None             # mgu-deploy (or we) already have this boot's copy
+        except (OSError, ValueError, AttributeError):
+            pass
+        with open(recmgr, encoding='utf-8') as f:
+            text = f.read()
+        tmp = at_boot + '.tmp-%d' % os.getpid()
+        with open(tmp, 'w') as f:
+            f.write(json.dumps({'boot': bid, 'text': text}, separators=(',', ':')) + '\n')
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, at_boot)
+        msg = ('recmgr list written by the wrong clock (%s): noted it as loaded at this boot for mgu-deploy'
+               % iso(st.st_mtime))
+        log(msg)
+        return msg
+    except (OSError, ValueError) as e:
+        log('recmgr note skipped: %s' % e)
+        return None
+
+
 def boot():
     """Seconds since boot, counting suspend; never moved by clock changes."""
     return time.clock_gettime(getattr(time, 'CLOCK_BOOTTIME', time.CLOCK_MONOTONIC))
@@ -287,6 +334,7 @@ def run(lease):
     next_check = 0.0
     waiting = False
     resets, summary_at = 0, boot()
+    skew = 0.0                 # how far ahead the wrong clock is (seconds), once seen
     while True:
         b = boot()
         if b >= next_check:
@@ -298,12 +346,16 @@ def run(lease):
             else:
                 waiting = False
                 try:
+                    before = time.time()
                     verdict, true_now, at = once(log, lease, apply=True)
                     if verdict == 'fail':
                         next_check = boot() + RETRY_S
                     else:
                         ref = (true_now, at)
                         next_check = boot() + OK_S
+                        if verdict == 'set':
+                            skew = max(skew, before - true_now)
+                            note_recmgr_at_boot(log, skew)
                 except Exception as e:  # noqa: BLE001: never crash-loop; try again later
                     log('sync failed: %s' % e)
                     next_check = boot() + RETRY_S
@@ -313,8 +365,10 @@ def run(lease):
                 was = time.time()
                 time.clock_settime(time.CLOCK_REALTIME, target)
                 resets += 1
+                skew = max(skew, was - target)
                 if resets == 1:
                     log('the clock was moved to %s; put back to %s' % (iso(was), iso(target)))
+                note_recmgr_at_boot(log, skew)
         if boot() - summary_at >= SUMMARY_S:
             if resets:
                 log('put the clock back %d times in the last %d min' % (resets, SUMMARY_S // 60))

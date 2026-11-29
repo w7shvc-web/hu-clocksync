@@ -55,6 +55,29 @@ ok(t is not None and abs(t - (REAL + 640)) < 1e-6, 'moved 168 days ahead again: 
 ok(cs.guard_target(ref_true, ref_boot, 1700.0, REAL + 700 + 30) is None, '30 s off (under GUARD_STEP_S): left alone')
 ok(cs.GUARD_S == 5, 'checks every 5 s')
 
+# the recmgr note for mgu-deploy: only for a list written by the wrong clock before this boot
+SKEW = 168 * 86400
+with tempfile.TemporaryDirectory() as d:
+    rl, ab, bi = os.path.join(d, 'recmgr.conf'), os.path.join(d, 'at-boot.json'), os.path.join(d, 'boot_id')
+    open(rl, 'w').write('[Whitelist]\nhu-clocksync\n[WhitelistExitSuccess]\nhu-clocksync\n')
+    open(bi, 'w').write('abcd-1234\n')
+    quiet = lambda m: None
+    now, up = REAL, 600.0                        # booted 10 min ago, clock now right
+    os.utime(rl, (REAL - 3600 + SKEW, REAL - 3600 + SKEW))   # written an hour before boot, by the wrong clock
+    r = cs.note_recmgr_at_boot(quiet, SKEW, rl, ab, bi, now, up)
+    j = json.load(open(ab))
+    ok(r and j['boot'] == 'abcd-1234' and 'hu-clocksync' in j['text'], 'list from before boot, wrong clock: noted for this boot')
+    ok(cs.note_recmgr_at_boot(quiet, SKEW, rl, ab, bi, now, up) is None, 'already noted for this boot: left alone')
+    os.remove(ab)
+    os.utime(rl, (REAL - 60 + SKEW, REAL - 60 + SKEW))       # written a minute ago (this boot), by the wrong clock
+    ok(cs.note_recmgr_at_boot(quiet, SKEW, rl, ab, bi, now, up) is None and not os.path.exists(ab),
+       'list written during this boot: not noted (recmgr did not load it)')
+    os.utime(rl, (REAL - 86400, REAL - 86400))               # written by a right clock
+    ok(cs.note_recmgr_at_boot(quiet, SKEW, rl, ab, bi, now, up) is None and not os.path.exists(ab),
+       "a right mtime: left to mgu-deploy's own check")
+    os.utime(rl, (REAL - 3600 + SKEW, REAL - 3600 + SKEW))
+    ok(cs.note_recmgr_at_boot(quiet, 0, rl, ab, bi, now, up) is None, 'no skew seen yet: nothing done')
+
 # the packed kit is what the deploy tool checks (sha256 per file, payload paths)
 with tempfile.TemporaryDirectory() as d:
     sys.path.insert(0, os.path.join(root, 'tools'))
