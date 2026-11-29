@@ -1,0 +1,15 @@
+# hu-clocksync: sets the system clock from three HTTPS sites (component.json; clocksync.py has the rules)
+[Unit]
+Description=Sets the head unit's system clock from the internet (hu-clocksync)
+After=network.target
+RequiresMountsFor=/var/opt
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/var/opt/mgu-python/current/bin/python3 -I /var/opt/hu-clocksync/current/clocksync.py run
+Restart=always
+RestartSec=30
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
